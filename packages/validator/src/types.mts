@@ -41,6 +41,7 @@ export interface OperationData {
   readonly block: BlockRef;
   readonly trx_op_id: string;
   readonly transaction_id: string;
+  readonly isVirtual?: boolean;
 }
 
 export interface TransactionEntity {

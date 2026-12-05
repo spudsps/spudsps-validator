@@ -59,6 +59,16 @@ export class BlockProcessor {
 
   process(block_num: number, rawBlock: HiveBlock, prev_l2_block_id: string): ProcessedBlock {
     const block = transformBlock(block_num, rawBlock);
+    if (this.svc.transitions.isTransitioned("validator_security_fixes", block_num)) {
+      // Upstream 1.6.0 requiresHiveParentValidation: the Hive block must extend the stored previous block.
+      const previousBlock = this.svc.blocks.getByBlockNum(block_num - 1);
+      if (previousBlock && previousBlock.block_id !== block.previous) {
+        throw new Error(`Hive block ${block_num} does not extend the stored previous block.`);
+      }
+      if (!previousBlock && this.svc.blocks.getLatestBlockNum() !== null) {
+        throw new Error(`Cannot validate Hive block ${block_num}: its previous block is not stored.`);
+      }
+    }
     const ref: BlockRef = {
       block_num,
       block_id: block.block_id,

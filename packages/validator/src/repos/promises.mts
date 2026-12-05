@@ -6,7 +6,13 @@ import { ErrorType, ValidationError } from "../util/errors.mjs";
 import { jsonbCanonical } from "../util/json.mjs";
 import { warn } from "../util/log.mjs";
 import { Err, Ok, OkVoid, type Result } from "../util/result.mjs";
-import { delegation_offer_fulfill_metadata_schema, delegation_offer_params_schema, delegation_promise_params_schema } from "../schema.mjs";
+import {
+  MAX_RENTAL_BLOCK,
+  delegation_offer_fulfill_metadata_schema,
+  delegation_offer_params_schema,
+  delegation_promise_params_schema,
+  legacy_fulfill_metadata_schema,
+} from "../schema.mjs";
 import type { ConfigLoader } from "./config.mjs";
 import { ACCOUNTS, type IAction } from "./context.mjs";
 import type { DelegationManager, RentalDelegationRepository } from "./delegations.mjs";
@@ -434,12 +440,25 @@ export class DelegationOfferPromiseHandler extends PromiseHandler {
     if (!delegation_offer_params_schema.isValidSync(promise.params)) {
       return Err(new ValidationError("Invalid delegation offer promise parameters.", action.id, ErrorType.InvalidPromiseParams));
     }
-    if (!delegation_offer_fulfill_metadata_schema.isValidSync(request.metadata)) {
-      return Err(new ValidationError("Invalid delegation offer fulfill metadata. Must include borrower, rental_id, and qty.", action.id, ErrorType.InvalidPromiseParams));
+    const strict = TRANSITION_POINTS.validator_security_fixes <= action.op.block_num;
+    const metadataSchema = strict ? delegation_offer_fulfill_metadata_schema : legacy_fulfill_metadata_schema;
+    if (!metadataSchema.isValidSync(request.metadata)) {
+      return Err(
+        new ValidationError(
+          strict
+            ? "Invalid delegation offer fulfill metadata. Must include valid borrower, rental_id, qty, and expiration_blocks."
+            : "Invalid delegation offer fulfill metadata. Must include borrower, rental_id, and qty.",
+          action.id,
+          ErrorType.InvalidPromiseParams,
+        ),
+      );
     }
     const params = promise.params as DelegationOfferParams;
     const metadata = request.metadata as DelegationOfferFulfillMetadata;
     const qtyRemaining = params.qty_remaining ?? params.qty;
+    if (strict && metadata.expiration_blocks > MAX_RENTAL_BLOCK - action.op.block_num) {
+      return Err(new ValidationError("Rental expiration block exceeds the maximum supported block number.", action.id, ErrorType.InvalidPromiseParams));
+    }
     if (!promise.controllers.includes(action.op.account)) {
       return Err(new ValidationError("Only controllers can fulfill delegation offers.", action.id, ErrorType.NoAuthority));
     }
@@ -568,6 +587,7 @@ export class DelegationOfferPromiseHandler extends PromiseHandler {
 export type CreatePromiseRequest = { type: string; id: string | null; controllers: string[]; fulfill_timeout_seconds?: number; params: unknown };
 export type FulfillPromiseRequest = { type: string; id: string; metadata: unknown };
 export type FulfillPromisesRequest = { type: string; ids: string[]; metadata: unknown };
+export type CancelPromisesRequest = { type: string; ids: string[] };
 
 export class PromiseManager {
   private static readonly EXPIRATION_ACCOUNT = ACCOUNTS.PROMISE_EXPIRATION;
@@ -816,8 +836,44 @@ export class PromiseManager {
     const handler = this.route(action.op.block_num, request.type);
     if (!handler) throw new Error("Invalid promise type");
     const promise = this.promises.getPromiseByTypeAndId(request.type, request.id)!;
+    return this.cancelLoadedPromise(handler, promise, action);
+  }
+
+  /** Upstream 1.6.0 PromiseManager.validateCancelPromises (cancel_promise_multi). */
+  validateCancelPromises(request: CancelPromisesRequest, action: IAction): Result {
+    const handler = this.route(action.op.block_num, request.type);
+    if (!handler) return Err(new ValidationError("Invalid promise type", action.id, ErrorType.InvalidPromiseType));
+    const ids = [...new Set(request.ids)];
+    const promises = this.promises.getPromisesByTypeAndIds(request.type, ids);
+    const notFound = ids.filter((id) => !promises.some((p) => p.ext_id === id));
+    if (notFound.length > 0) return Err(new ValidationError(handler.getPromisesNotFoundErrorMessage(notFound), action.id, ErrorType.InvalidPromise));
+    const notCancellable = promises.filter((p) => p.status !== "open" && p.status !== "fulfilled").map((p) => p.ext_id);
+    if (notCancellable.length > 0) return Err(new ValidationError(handler.getPromisesNotOpenErrorMessage(notCancellable), action.id, ErrorType.InvalidPromiseStatus));
+    for (const promise of promises) {
+      const hr = handler.validateCancelPromise({ type: request.type, id: promise.ext_id }, promise, action);
+      if (!hr.ok) return hr;
+    }
+    return OkVoid();
+  }
+
+  /** Upstream 1.6.0 PromiseManager.cancelPromises: cancels in deduplicated request order. */
+  cancelPromises(request: CancelPromisesRequest, action: IAction): EventLog[] {
+    const handler = this.route(action.op.block_num, request.type);
+    if (!handler) throw new Error("Invalid promise type");
+    const ids = [...new Set(request.ids)];
+    const promises = this.promises.getPromisesByTypeAndIds(request.type, ids);
+    const logs: EventLog[] = [];
+    for (const id of ids) {
+      const promise = promises.find((p) => p.ext_id === id)!;
+      logs.push(...this.cancelLoadedPromise(handler, promise, action));
+    }
+    return logs;
+  }
+
+  private cancelLoadedPromise(handler: PromiseHandler, promise: PromiseEntity, action: IAction): EventLog[] {
+    const request = { type: promise.type, id: promise.ext_id };
     const handlerLogs: EventLog[] = [];
-    if (promise.status === "fulfilled") handlerLogs.push(...handler.reversePromise({ type: request.type, id: request.id }, promise, action));
+    if (promise.status === "fulfilled") handlerLogs.push(...handler.reversePromise(request, promise, action));
     handlerLogs.push(...handler.cancelPromise(request, promise, action));
     const [, updateLogs] = this.promises.update(
       { action: "cancel", previous_status: promise.status, actor: action.op.account, type: promise.type, ext_id: promise.ext_id, status: "cancelled", fulfilled_at: null, fulfilled_by: null, fulfilled_expiration: null },

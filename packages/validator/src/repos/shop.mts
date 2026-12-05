@@ -6,6 +6,7 @@
  * Schemas are copied verbatim (yup 0.32.11): `Shop.from` casts the config, and the cast output
  * (defaults, key order) feeds the sale hash and the transfers.
  */
+import { BigNumber } from "bignumber.js";
 import { sha256 } from "js-sha256";
 import yup from "yup";
 import { hiveUsernameOrSystemAccount } from "../schema.mjs";
@@ -14,6 +15,8 @@ import { isSystemAccount } from "../util/accounts.mjs";
 import { ErrorType, ValidationError } from "../util/errors.mjs";
 import { warn } from "../util/log.mjs";
 import type { ConfigLoader } from "./config.mjs";
+import { PriceFeedError } from "./price_feed.mjs";
+import { TRANSITION_POINTS } from "./transitions.mjs";
 
 const { array, boolean, date, mixed, number, object, string } = yup;
 
@@ -74,7 +77,9 @@ export type SaleTransfer = {
 export class ShopError extends Error {}
 export class SaleError extends ValidationError {}
 
-type Aid = { readonly id: string };
+/** Upstream SaleAction: an ActionIdentifier that may carry its operation. */
+type Aid = { readonly id: string; readonly op?: { readonly block_num: number; readonly block_time: Date } };
+type ActionBlock = { readonly block_num: number; readonly block_time: Date };
 
 export interface Time {
   current(): Date | undefined;
@@ -86,7 +91,7 @@ export interface BalanceGetter {
   ): { player: string; token: string; balance: number }[];
 }
 export interface PriceConsumer {
-  getPriceAtPoint(token: string, time: Date): number | undefined;
+  getPriceAtPoint(token: string, time: Date, blockNum?: number): number | undefined;
 }
 
 type BonusResult =
@@ -199,6 +204,7 @@ export class Shop {
     private readonly time: Time,
     private readonly balanceGetter: BalanceGetter,
     private readonly consumer: PriceConsumer,
+    private readonly useSecurePricing: (blockNum: number) => boolean = () => false,
   ) {}
 
   clear(): void {
@@ -319,15 +325,33 @@ export class Shop {
     return this.tokenSales.has(id);
   }
 
-  private convertCurrency(token: string, amount: number, time: Date): number {
-    // PriceFeedError is swallowed upstream; the median calculator only throws it on no entries,
-    // which getPriceAtPoint never passes it.
-    const pricepoint = this.consumer.getPriceAtPoint(token, time);
-    if (!pricepoint || pricepoint <= 0)
+  /** Upstream 1.6.0 getConversionPrice; with an action (secure pricing) a bad price fails the sale. */
+  private getConversionPrice(
+    token: string,
+    time: Date,
+    action?: { aid: Aid; blockNum: number },
+  ): number {
+    let pricepoint: number | undefined;
+    try {
+      pricepoint = action
+        ? this.consumer.getPriceAtPoint(token, time, action.blockNum)
+        : this.consumer.getPriceAtPoint(token, time);
+    } catch (e) {
+      // Swallow PriceFeedError and leave pricepoint undefined
+      if (!(e instanceof PriceFeedError)) throw e;
+    }
+    if (!pricepoint || pricepoint <= 0 || (action && !Number.isFinite(pricepoint))) {
+      if (action)
+        throw new SaleError(
+          `Shop did not find a valid price for token ${token}.`,
+          action.aid.id,
+          ErrorType.SaleOfferMismatch,
+        );
       throw new ShopError(
         `Shop did not find a valid price for token ${token} at time ${time}.`,
       );
-    return amount / pricepoint;
+    }
+    return pricepoint;
   }
 
   private normalizePriceEntry(
@@ -343,7 +367,8 @@ export class Shop {
         currency: entry.accepted_currency,
         amount:
           saleQty *
-          this.convertCurrency(entry.accepted_currency, entry.amount, time),
+          (entry.amount /
+            this.getConversionPrice(entry.accepted_currency, time)),
       };
     }
     throw new ShopError(
@@ -354,12 +379,102 @@ export class Shop {
   private static summarizeCosts(
     final: PriceEntry[],
     discount?: NormalizedSaleDiscount,
+    secure = false,
   ): Map<string, number> {
     const m = new Map<string, number>();
     if (discount) m.set(discount.token, discount.qty);
-    for (const p of final)
-      m.set(p.currency, (m.get(p.currency) ?? 0) + p.amount);
+    for (const p of final) {
+      const current = m.get(p.currency) ?? 0;
+      m.set(p.currency, secure ? new BigNumber(current).plus(p.amount).toNumber() : current + p.amount);
+    }
     return m;
+  }
+
+  private static discountable(entry: PriceEntry): boolean {
+    return entry.currency === "USD" || !!entry.discountable;
+  }
+
+  private static validateDiscount(
+    claimedDiscount: NormalizedSaleDiscount,
+    item: ShopItem,
+    aid: Aid,
+    saleQty: number,
+    secure = false,
+  ): DiscountEntry {
+    const providedDiscount = item.discount;
+    if (
+      !providedDiscount ||
+      providedDiscount.currency !== claimedDiscount.token ||
+      (secure
+        ? new BigNumber(providedDiscount.max_amount).times(saleQty).lt(claimedDiscount.qty)
+        : providedDiscount.max_amount * saleQty < claimedDiscount.qty)
+    ) {
+      throw new SaleError(
+        `Claimed discount does not apply to provided discount options.`,
+        aid.id,
+        ErrorType.SaleDiscountMismatch,
+      );
+    }
+    return providedDiscount;
+  }
+
+  /** Upstream 1.6.0 ledgerAmount: a non-negative amount exactly representable at 3 decimals. */
+  private static ledgerAmount(amount: BigNumber, aid: Aid): number {
+    const value = amount.toNumber();
+    if (!amount.isFinite() || amount.lt(0) || amount.decimalPlaces()! > 3 || !amount.eq(value)) {
+      throw new SaleError(
+        "Sale transfer amount cannot be represented at ledger precision (3 decimal places).",
+        aid.id,
+        ErrorType.SaleOfferMismatch,
+      );
+    }
+    return value;
+  }
+
+  /** Upstream 1.6.0 securePrices: discounts in config order, then USD converted and rounded up. */
+  private securePrices(
+    item: ShopItem,
+    saleQty: number,
+    discount: NormalizedSaleDiscount | undefined,
+    aid: Aid,
+    block: ActionBlock,
+  ): PriceEntry[] {
+    let budget = new BigNumber(0);
+    if (discount) {
+      const provided = Shop.validateDiscount(discount, item, aid, saleQty, true);
+      const currencies = new Set(item.price.filter(Shop.discountable).map((entry) => entry.currency));
+      if (currencies.size > 1) {
+        throw new SaleError(
+          "Sale discount cannot be allocated across different price currencies.",
+          aid.id,
+          ErrorType.SaleDiscountMismatch,
+        );
+      }
+      budget = new BigNumber(discount.qty).times(provided.discount_rate);
+    }
+    const prices: PriceEntry[] = [];
+    for (const entry of item.price) {
+      let amount = new BigNumber(entry.amount).times(saleQty);
+      if (discount && Shop.discountable(entry)) {
+        const applied = BigNumber.minimum(amount, budget);
+        amount = amount.minus(applied);
+        budget = budget.minus(applied);
+      }
+      let currency = entry.currency;
+      if (currency === "USD") {
+        if (!entry.accepted_currency) {
+          throw new ShopError(`Shop cannot process a sale that has solely USD listed as currency.`);
+        }
+        currency = entry.accepted_currency;
+        const rate = this.getConversionPrice(currency, block.block_time, { aid, blockNum: block.block_num });
+        // Round the converted cost up to the next 0.001 token.
+        const scaled = amount.shiftedBy(3);
+        const units = scaled.dividedToIntegerBy(rate);
+        amount = units.plus(scaled.mod(rate).gt(0) ? 1 : 0).shiftedBy(-3);
+      }
+      prices.push({ ...entry, currency, amount: Shop.ledgerAmount(amount, aid) });
+    }
+    return prices;
   }
 
   private applyDiscount(
@@ -368,24 +483,13 @@ export class Shop {
     aid: Aid,
     saleQty: number,
   ): PriceEntry[] {
-    const providedDiscount = item.discount;
     if (!claimedDiscount) return item.price;
-    if (
-      !providedDiscount ||
-      providedDiscount.currency !== claimedDiscount.token ||
-      providedDiscount.max_amount * saleQty < claimedDiscount.qty
-    ) {
-      throw new SaleError(
-        `Claimed discount does not apply to provided discount options.`,
-        aid.id,
-        ErrorType.SaleDiscountMismatch,
-      );
-    }
+    const providedDiscount = Shop.validateDiscount(claimedDiscount, item, aid, saleQty);
     const nprices: PriceEntry[] = [];
     const discount = claimedDiscount.qty * providedDiscount.discount_rate;
     const discountPerUnit = discount / saleQty;
     for (const entry of item.price) {
-      if (entry.currency === "USD" || entry.discountable)
+      if (Shop.discountable(entry))
         nprices.push({
           ...entry,
           amount: Math.max(entry.amount - discountPerUnit, 0),
@@ -453,7 +557,8 @@ export class Shop {
     }
 
     const { start_date, balance_account } = item;
-    const now = this.time.current();
+    const actionBlock = aid.op && this.useSecurePricing(aid.op.block_num) ? aid.op : undefined;
+    const now = actionBlock ? actionBlock.block_time : this.time.current();
     if (now === undefined)
       throw new ShopError(
         `Shop had to process a sale before it processed a block.`,
@@ -490,17 +595,24 @@ export class Shop {
     }
 
     const claimedDiscount = sale.discount_token;
-    const finalPrice: PriceEntry[] = [];
+    const secure = actionBlock !== undefined;
+    const finalPrice: PriceEntry[] = actionBlock
+      ? this.securePrices(item, sale.qty, claimedDiscount, aid, actionBlock)
+      : [];
     const priceReports: TypeItem[] = [];
-    for (const pe of this.applyDiscount(claimedDiscount, item, aid, sale.qty)) {
-      const price = this.normalizePriceEntry(pe, now, sale.qty);
-      finalPrice.push(price);
-      priceReports.push(...priceReport(price));
+    if (secure) {
+      priceReports.push(...finalPrice.flatMap(priceReport));
+    } else {
+      for (const pe of this.applyDiscount(claimedDiscount, item, aid, sale.qty)) {
+        const price = this.normalizePriceEntry(pe, now, sale.qty);
+        finalPrice.push(price);
+        priceReports.push(...priceReport(price));
+      }
     }
     if (bonus.type === "valid")
       finalPrice.push({ amount: bonus.token_qty, currency: bonus.token });
 
-    const summary = Shop.summarizeCosts(finalPrice, claimedDiscount);
+    const summary = Shop.summarizeCosts(finalPrice, claimedDiscount, secure);
     const balances = this.balanceGetter.getBalances(player).reduce((m, x) => {
       m.set(x.token, (m.get(x.token) ?? 0) + x.balance);
       return m;
@@ -530,6 +642,26 @@ export class Shop {
         throw new ShopError(
           `Sale [${String(sale.id)}] has both distribution and distributions: [${JSON.stringify(d)}] and [${JSON.stringify(ds)}}]`,
         );
+      }
+      if (secure) {
+        const parts = ds ?? (d ? [d] : []);
+        let totalFraction = new BigNumber(0);
+        const total = new BigNumber(price.amount);
+        let remainder = total;
+        for (const part of parts) {
+          if (!Number.isFinite(part.fraction) || part.fraction < 0) {
+            throw new SaleError("Sale distribution fractions must be finite and nonnegative.", aid.id, ErrorType.SaleOfferMismatch);
+          }
+          totalFraction = totalFraction.plus(part.fraction);
+          if (totalFraction.gt(1)) {
+            throw new SaleError("Sale distribution fractions sum to more than 1.", aid.id, ErrorType.SaleOfferMismatch);
+          }
+          const amount = total.times(part.fraction).shiftedBy(3).integerValue(BigNumber.ROUND_DOWN).shiftedBy(-3);
+          results.push({ from: player, to: part.account, token: price.currency, amount: Shop.ledgerAmount(amount, aid) });
+          remainder = remainder.minus(amount);
+        }
+        results.push({ from: player, to: balance_account, token: price.currency, amount: Shop.ledgerAmount(remainder, aid) });
+        continue;
       }
       if (d) {
         if (!isFinite(d.fraction))
@@ -618,6 +750,11 @@ export class Shop {
         ...purchaseReports,
       ],
     });
+    if (secure) {
+      // Check every transfer before writing any of them.
+      const result = results.filter((transfer) => Shop.ledgerAmount(new BigNumber(transfer.amount), aid) > 0);
+      return { result, report };
+    }
     return { result: results, report };
   }
 }
@@ -665,7 +802,7 @@ export class ValidatorShop extends Shop {
     balanceGetter: BalanceGetter,
     consumer: PriceConsumer,
   ) {
-    super(time, balanceGetter, consumer);
+    super(time, balanceGetter, consumer, (blockNum) => TRANSITION_POINTS.token_quantity_precision <= blockNum);
     config.onChange("shop", () => this.register(this.config.shop));
     this.register(config.shop);
   }

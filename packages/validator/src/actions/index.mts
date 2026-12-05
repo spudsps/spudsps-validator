@@ -6,6 +6,7 @@ import * as S from "../schema.mjs";
 import type { Services } from "../services.mjs";
 import { EventLog, type OperationData } from "../types.mjs";
 import { isSystemAccount } from "../util/accounts.mjs";
+import { roundPriceForNumeric12_6 } from "../util/pg_numeric.mjs";
 import { ErrorType, ValidationError } from "../util/errors.mjs";
 import type { ConfigData } from "../repos/config.mjs";
 import { ACCOUNTS, TOKENS, TokenSupport } from "../repos/context.mjs";
@@ -85,7 +86,7 @@ class SetAuthorityAction extends Action<{ delegation: string[] }> {
 // ---------------------------------------------------------------------------
 class BurnAction extends Action<{ account: string; to: string; token: string; qty: number }> {
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.burn, op, data, index);
+    super(S.burn.forOperation(op, svc.transitions), op, data, index);
   }
   validate() {
     const balance = this.svc.balances.getBalance(this.op.account, this.params.token);
@@ -131,7 +132,7 @@ class ClaimStakingRewardsAction extends Action<Record<string, never>> {
 class DelegateTokensAction extends Action<{ token: string; to: string; qty: number; player?: string }> {
   private readonly toPlayer: string;
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.delegate_tokens, op, data, index);
+    super(S.delegate_tokens.forOperation(op, svc.transitions), op, data, index);
     this.toPlayer = this.params.player ?? this.op.account;
   }
   validate() {
@@ -151,7 +152,7 @@ class DelegateTokensAction extends Action<{ token: string; to: string; qty: numb
 class ReturnTokensAction extends Action<{ token: string; from: string; qty: number; player?: string }> {
   private readonly fromPlayer: string;
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.return_tokens, op, data, index);
+    super(S.return_tokens.forOperation(op, svc.transitions), op, data, index);
     this.fromPlayer = this.params.player ?? this.op.account;
   }
   validate() {
@@ -204,7 +205,7 @@ class ShopPurchaseAction extends Action<Sale & { id: string }> {
 class StakeTokensMultiAction extends AdminAction<{ token: string; to_player?: string; multi: { from: string; qty: number }[] }> {
   private readonly stakedToken?: string;
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(svc.config, S.stake_tokens_multi, op, data, index);
+    super(svc.config, S.stake_tokens_multi.forOperation(op, svc.transitions), op, data, index);
     this.stakedToken = TokenSupport.stake(this.params.token);
   }
   override validate() {
@@ -221,12 +222,21 @@ class StakeTokensMultiAction extends AdminAction<{ token: string; to_player?: st
       grouped[cur.from] += cur.qty;
     }
     const isAdmin = this.svc.config.isAdmin(this.op.account);
+    if (!this.op.active_auth && this.svc.transitions.isTransitioned("validator_security_fixes", this.op.block_num)) {
+      throw this.err("Active key is required when staking from system accounts.", ErrorType.ActiveKeyRequired);
+    }
     for (const [from, qty] of Object.entries(grouped)) {
       if (this.op.block_num > 105721365 && isSystemAccount(from) && !isAdmin) {
         throw this.err("Cannot stake from system account as non admin", ErrorType.AdminOnly);
       }
+      if (from.length > 50) {
+        throw this.err("Staking account exceeds the database limit of 50 characters.", ErrorType.InvalidAccountLength);
+      }
       const balance = this.svc.balances.getBalance(from, this.params.token);
       if (balance < qty) throw this.err("Cannot stake more than the currently available liquid token balance.", ErrorType.InsufficientBalance);
+    }
+    if (this.params.to_player!.length > 50) {
+      throw this.err("Staking recipient exceeds the database limit of 50 characters.", ErrorType.InvalidAccountLength);
     }
     return true;
   }
@@ -245,7 +255,7 @@ class StakeTokensMultiAction extends AdminAction<{ token: string; to_player?: st
 class StakeTokensAction extends Action<{ token: string; to_player?: string; from_player?: string; qty: number }> {
   private readonly stakedToken?: string;
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.stake_tokens, op, data, index);
+    super(S.stake_tokens.forOperation(op, svc.transitions), op, data, index);
     this.stakedToken = TokenSupport.stake(this.params.token);
   }
   validate() {
@@ -259,8 +269,17 @@ class StakeTokensAction extends Action<{ token: string; to_player?: string; from
     const isFromSystemAccount = isSystemAccount(this.params.from_player);
     const isAdmin = this.svc.config.isAdmin(this.op.account);
     if (isFromSystemAccount && !isAdmin) throw this.err("Cannot stake from system account as non admin", ErrorType.AdminOnly);
+    if (isFromSystemAccount && !this.op.active_auth && this.svc.transitions.isTransitioned("validator_security_fixes", this.op.block_num)) {
+      throw this.err("Active key is required when staking from a system account.", ErrorType.ActiveKeyRequired);
+    }
+    if (this.params.from_player.length > 50) {
+      throw this.err("Staking account exceeds the database limit of 50 characters.", ErrorType.InvalidAccountLength);
+    }
     const balance = this.svc.balances.getBalance(this.params.from_player, this.params.token);
     if (balance < this.params.qty) throw this.err("Cannot stake more than the currently available liquid token balance.", ErrorType.InsufficientBalance);
+    if (this.params.to_player.length > 50) {
+      throw this.err("Staking recipient exceeds the database limit of 50 characters.", ErrorType.InvalidAccountLength);
+    }
     return true;
   }
   process() {
@@ -273,7 +292,7 @@ class StakeTokensAction extends Action<{ token: string; to_player?: string; from
 
 class TokenAwardAction extends AdminAction<{ to: string; from: string; token: string; qty: number }> {
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(svc.config, S.token_award, op, data, index);
+    super(svc.config, S.token_award.forOperation(op, svc.transitions), op, data, index);
   }
   override validate() {
     super.validate();
@@ -299,7 +318,7 @@ type MultiTransfer = { type?: string; multi: { token: string; to: { name: string
 
 class TokenTransferMultiAction extends Action<MultiTransfer> {
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.token_transfer_multi, op, data, index);
+    super(S.token_transfer_multi.forOperation(op, svc.transitions), op, data, index);
   }
   override isSupported() {
     if (this.params.multi.length === 0) return false;
@@ -364,7 +383,7 @@ class TokenTransferMultiAction extends Action<MultiTransfer> {
 
 class TokenTransferAction extends Action<{ to: string; token: string; qty: number; key?: unknown }> {
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.token_transfer, op, data, index);
+    super(S.token_transfer.forOperation(op, svc.transitions), op, data, index);
   }
   validate() {
     if (!this.params.to.startsWith("$")) this.params.to = this.params.to.toLowerCase().trim();
@@ -398,10 +417,15 @@ class TokenTransferAction extends Action<{ to: string; token: string; qty: numbe
   }
 }
 
-class TokenUnstakingAction extends Action<{ player: string; unstake_amount: number; token: string; update: () => void }> {
+class TokenUnstakingAction extends Action<{ player: string; unstake_amount: number; token: string; update: () => EventLog | void }> {
   private readonly stakedToken?: string;
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.token_unstaking, op, data, index);
+    super(
+      op.isVirtual === true && svc.transitions.isTransitioned("validator_security_fixes", op.block_num) ? S.token_unstaking_with_reschedule : S.token_unstaking,
+      op,
+      data,
+      index,
+    );
     this.stakedToken = TokenSupport.stake(this.params.token);
   }
   validate() {
@@ -410,6 +434,8 @@ class TokenUnstakingAction extends Action<{ player: string; unstake_amount: numb
   }
   process() {
     if (!this.stakedToken) throw this.err("Staking is not supported for the specified token.", ErrorType.NoStakingToken);
+    // A zero payout only reschedules the record.
+    if (this.params.unstake_amount === 0) return [this.params.update() as EventLog];
     const results: EventLog[] = this.svc.stakingRewards.claimAll(this.params.player, [this.params.unstake_amount * -1, this.stakedToken], this);
     const amount_remaining = this.svc.balances.getBalance(this.params.player, this.stakedToken);
     const unstake_amount = Math.min(this.params.unstake_amount, amount_remaining);
@@ -429,7 +455,7 @@ class TokenUnstakingAction extends Action<{ player: string; unstake_amount: numb
 class UndelegateTokensMultiAction extends Action<{ token: string; data: { from: string; qty: number }[]; player?: string }> {
   private readonly toPlayer: string;
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.undelegate_tokens_multi, op, data, index);
+    super(S.undelegate_tokens_multi.forOperation(op, svc.transitions), op, data, index);
     this.toPlayer = this.params.player ?? this.op.account;
   }
   validate() {
@@ -454,7 +480,7 @@ class UndelegateTokensMultiAction extends Action<{ token: string; data: { from: 
 class UndelegateTokensAction extends Action<{ token: string; from: string; qty: number; player?: string }> {
   private readonly toPlayer: string;
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.undelegate_tokens, op, data, index);
+    super(S.undelegate_tokens.forOperation(op, svc.transitions), op, data, index);
     this.toPlayer = this.params.player ?? this.op.account;
   }
   validate() {
@@ -476,7 +502,7 @@ class UndelegateTokensAction extends Action<{ token: string; from: string; qty: 
 
 class UnstakeTokensAction extends Action<{ token: string; qty: number }> {
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.unstake_tokens, op, data, index);
+    super(S.unstake_tokens.forOperation(op, svc.transitions), op, data, index);
   }
   validate() {
     const staked = TokenSupport.stake(this.params.token);
@@ -618,11 +644,23 @@ class TopPriceFeedAction extends Action<{ updates: { token: string; price: numbe
     super(S.price_feed, op, data, index);
   }
   validate() {
+    this.safePriceUpdates();
     return true;
+  }
+  /** Upstream 1.6.0 safePriceUpdates: from validator_security_fixes, prices are rounded to numeric(12,6). */
+  private safePriceUpdates(): { token: string; price: number }[] {
+    if (!this.svc.transitions.isTransitioned("validator_security_fixes", this.op.block_num)) return this.params.updates;
+    return this.params.updates.map((update) => {
+      const price = roundPriceForNumeric12_6(update.price);
+      if (price === undefined) {
+        throw this.err(`Price for ${update.token} cannot fit PostgreSQL numeric(12,6) after rounding.`, ErrorType.InvalidConfig);
+      }
+      return { ...update, price };
+    });
   }
   process() {
     const results: EventLog[] = [];
-    for (const update of this.params.updates) {
+    for (const update of this.safePriceUpdates()) {
       if (update.token !== TOKENS.SPS) continue;
       results.push(
         ...this.svc.priceFeed.addPriceEntry({
@@ -706,6 +744,10 @@ class UpdateValidatorAction extends Action<{ is_active: boolean; post_url?: stri
       if (!this.svc.hiveAccounts.onlyHiveAccounts([this.params.reward_account])) throw this.err("reward_account must be a valid hive account", ErrorType.AccountNotKnown);
       if (this.params.reward_account === this.op.account) throw this.err("reward_account cannot be the same as the validator account", ErrorType.DuplicateAccount);
     }
+    // PostgreSQL ignores trailing spaces when enforcing varchar limits.
+    if (this.params.post_url && Array.from(this.params.post_url.replace(/ +$/, "")).length > 1024) {
+      throw this.err("post_url exceeds the database limit of 1024 characters.", ErrorType.InvalidValidatorUrl);
+    }
     return true;
   }
   process() {
@@ -783,6 +825,24 @@ class CancelPromiseAction extends Action<{ type: string; id: string }> {
   }
 }
 
+/** Upstream 1.6.0 cancel_promises.ts, supported from validator_security_fixes. */
+class CancelPromisesAction extends Action<{ type: string; ids: string[] }> {
+  constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
+    super(S.cancel_promise_multi, op, data, index);
+  }
+  override isSupported() {
+    return this.svc.transitions.isTransitioned("validator_security_fixes", this.op.block_num);
+  }
+  validate() {
+    const v = this.svc.promiseManager.validateCancelPromises({ type: this.params.type, ids: this.params.ids }, this);
+    if (!v.ok) throw v.error;
+    return true;
+  }
+  process() {
+    return this.svc.promiseManager.cancelPromises({ type: this.params.type, ids: this.params.ids }, this);
+  }
+}
+
 class CompletePromiseAction extends Action<{ type: string; id: string }> {
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
     super(S.complete_promise, op, data, index);
@@ -815,7 +875,7 @@ type CreatePromiseParams = { controllers: string[]; type: string; id?: string | 
 
 class LegacyCreatePromiseAction extends AdminAction<CreatePromiseParams> {
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(svc.config, S.create_promise_legacy, op, data, index);
+    super(svc.config, S.create_promise_legacy.forOperation(op, svc.transitions), op, data, index);
   }
   override validate() {
     if (!super.validate()) return false;
@@ -836,7 +896,7 @@ class LegacyCreatePromiseAction extends AdminAction<CreatePromiseParams> {
 
 class CreatePromiseAction extends Action<CreatePromiseParams> {
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.create_promise, op, data, index);
+    super(S.create_promise.forOperation(op, svc.transitions), op, data, index);
   }
   validate() {
     const v = this.svc.promiseManager.validateCreatePromise(
@@ -890,7 +950,7 @@ class ExpireRentalDelegationsAction extends Action<{ block_num: number }> {
 
 class FulfillPromiseAction extends Action<{ type: string; id: string; metadata?: unknown }> {
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.fulfill_promise, op, data, index);
+    super(S.fulfill_promise.forOperation(op, svc.transitions), op, data, index);
   }
   validate() {
     const v = this.svc.promiseManager.validateFulfillPromise({ type: this.params.type, id: this.params.id, metadata: this.params.metadata }, this);
@@ -904,7 +964,7 @@ class FulfillPromiseAction extends Action<{ type: string; id: string; metadata?:
 
 class FulfillPromisesAction extends Action<{ type: string; ids: string[]; metadata?: unknown }> {
   constructor(op: Op, data: unknown, index: number, private readonly svc: Services) {
-    super(S.fulfill_promise_multi, op, data, index);
+    super(S.fulfill_promise_multi.forOperation(op, svc.transitions), op, data, index);
   }
   validate() {
     const v = this.svc.promiseManager.validateFulfillPromises({ type: this.params.type, ids: this.params.ids, metadata: this.params.metadata }, this);
@@ -1041,6 +1101,7 @@ export class ActionRouter {
       { name: "fulfill_promise_multi", factory: f(FulfillPromisesAction) },
       { name: "reverse_promise", factory: f(ReversePromiseAction) },
       { name: "cancel_promise", factory: f(CancelPromiseAction) },
+      { name: "cancel_promise_multi", factory: f(CancelPromisesAction) },
       { name: "complete_promise", factory: f(CompletePromiseAction) },
       { name: "activate_license", factory: f(ActivateLicenseAction) },
       { name: "deactivate_license", factory: f(DeactivateLicenseAction) },

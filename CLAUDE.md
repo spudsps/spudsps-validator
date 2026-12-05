@@ -5,7 +5,7 @@ Guidance for Claude Code when working in this repository.
 ## What this is
 
 A minimal in-memory port of the TheSPSDAO/SPS-Validator block processor (target upstream
-1.5.1) that computes identical L2 block hashes with no database or web UI, and performs
+1.6.0) that computes identical L2 block hashes with no database or web UI, and performs
 validator duties (signs and broadcasts; `src/validator/broadcast.mts`).
 The upstream source is checked out at `~/Code/SPS-Validator`; a running upstream node's
 Postgres is the ground truth for backtests. Usage is documented at

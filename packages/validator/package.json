@@ -1,6 +1,6 @@
 {
   "name": "@spudsps/validator",
-  "version": "1.0.0",
+  "version": "1.6.0",
   "private": true,
   "description": "Minimal SPS validator: replays Hive blocks in memory, computes L2 block hashes and performs validator duties",
   "type": "module",
@@ -43,6 +43,7 @@
     "@noble/hashes": "^2.4.0",
     "@noble/secp256k1": "^3.2.0",
     "@scure/base": "^2.4.0",
+    "bignumber.js": "9.1.2",
     "js-sha256": "^0.11.0",
     "pg": "^8.23.1",
     "seedrandom": "^3.0.5",

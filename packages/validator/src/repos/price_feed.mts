@@ -4,6 +4,7 @@ import { numberToScaled, scaledToNumber } from "../util/num.mjs";
 import { pgCompare } from "../util/collate.mjs";
 import type { BlockRepository } from "./blocks.mjs";
 import type { ConfigLoader } from "./config.mjs";
+import { TRANSITION_POINTS } from "./transitions.mjs";
 import type { ValidatorRepository } from "./validators.mjs";
 
 export type PriceEntry = { validator: string; token: string; block_num: number; block_time: Date; token_price: number };
@@ -51,6 +52,13 @@ export class PriceHistoryRepository {
   }
 }
 
+/** Upstream PriceFeedError (the shop swallows it and reports no valid price). */
+export class PriceFeedError extends Error {}
+
+/** Use quotes no more than 24 hours old and timestamped at or before the purchase (upstream 1.6.0). */
+export const POSTGRES_PRICE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const MINIMUM_FRESH_TOP_VALIDATOR_QUOTES = 3;
+
 /** MedianPriceCalculator.calculate (entries are never empty here). */
 function median(entries: PriceEntry[]): number {
   const prices = entries.map((e) => e.token_price).sort((a, b) => a - b);
@@ -97,16 +105,51 @@ export class PriceFeedProducer {
     return this.since === undefined ? new Map() : this.priceHistory.groupedHistory(this.since);
   }
 
-  /** RawPriceFeed.getPriceAtPoint */
-  getPriceAtPoint(token: string, block_time: Date): number | undefined {
-    void block_time; // the median calculator ignores the time
+  /**
+   * RawPriceFeed.getPriceAtPoint. From token_quantity_precision, the SpsPriceFeed safety policy
+   * prices from at least three fresh quotes by the current (canonically ranked) top validators.
+   * @throws PriceFeedError
+   */
+  getPriceAtPoint(token: string, block_time: Date, block_num?: number): number | undefined {
     let cache = this.cache();
     if (cache.size === 0) {
       this.fill();
       cache = this.cache();
     }
-    const relevant = cache.get(token);
-    return relevant?.length ? median(relevant) : undefined;
+    const entries = cache.get(token) ?? [];
+    if (!this.isSafetyActiveAt(block_time, block_num)) return entries.length ? median(entries) : undefined;
+
+    const purchaseTime = block_time.getTime();
+    const eligible = this.getCanonicalTopValidators();
+    const fresh = entries.filter((entry) => {
+      const quoteTime = entry.block_time.getTime();
+      return eligible.has(entry.validator) && Number.isFinite(quoteTime) && quoteTime <= purchaseTime && purchaseTime - quoteTime <= POSTGRES_PRICE_MAX_AGE_MS;
+    });
+    if (fresh.length < MINIMUM_FRESH_TOP_VALIDATOR_QUOTES) {
+      throw new PriceFeedError(`Need at least ${MINIMUM_FRESH_TOP_VALIDATOR_QUOTES} fresh top-validator price entries for ${token}`);
+    }
+    return median(fresh);
+  }
+
+  /** SpsPriceFeed safetyPolicy.isActiveAt */
+  private isSafetyActiveAt(block_time: Date, explicitBlockNum?: number): boolean {
+    const t = TRANSITION_POINTS.token_quantity_precision;
+    if (explicitBlockNum !== undefined) return t <= explicitBlockNum;
+    // The purchase block is not persisted yet. A later timestamp identifies it as the next block.
+    const latestBlockNum = this.blocks.getLatestBlockNum();
+    let purchaseBlockNum = this.blocks.getLastBlockNumBefore(new Date(block_time.getTime() + 1));
+    if (latestBlockNum !== null) {
+      const latestBlock = this.blocks.getByBlockNum(latestBlockNum);
+      if (latestBlock && block_time > latestBlock.block_time && purchaseBlockNum === latestBlockNum) purchaseBlockNum = latestBlockNum + 1;
+    }
+    return purchaseBlockNum !== null && t <= purchaseBlockNum;
+  }
+
+  /** SpsPriceFeed safetyPolicy.getTopValidators */
+  private getCanonicalTopValidators(): ReadonlySet<string> {
+    const limit = this.config.validator?.num_top_validators;
+    if (!limit) return new Set<string>();
+    return new Set(this.validators.getValidators({ limit, is_active: true }, "canonical").map(({ account_name }) => account_name));
   }
 
   /** Upstream RawPriceFeed.addPriceEntry (used by the legacy admin feed). */
@@ -126,7 +169,7 @@ export class PriceFeedProducer {
     const lastEntry = this.priceHistory.getLastPriceEntry(pe.validator, pe.token);
     if (lastEntry && lastEntry.block_num + pf.interval_blocks > pe.block_num) return [];
     if (!this.switchedOver(pe)) return this.rawAdd(pe);
-    const top = this.getTopValidators();
+    const top = this.getTopValidators(pe.block_num);
     if (top.some((v) => v.account_name === pe.validator)) return this.rawAdd(pe);
     return [];
   }
@@ -138,9 +181,9 @@ export class PriceFeedProducer {
     return pe.block_num >= startBlock;
   }
 
-  private getTopValidators() {
+  private getTopValidators(blockNum: number) {
     const limit = this.config.validator?.num_top_validators;
-    if (limit) return this.validators.getValidators({ limit, is_active: true });
+    if (limit) return this.validators.getValidators({ limit, is_active: true }, blockNum);
     return [];
   }
 }
