@@ -9,7 +9,7 @@ A minimal in-memory port of the TheSPSDAO/SPS-Validator block processor (target 
 validator duties (signs and broadcasts; `src/validator/broadcast.mts`).
 The upstream source is checked out at `~/Code/SPS-Validator`; a running upstream node's
 Postgres is the ground truth for backtests. Usage is documented at
-[spudsps.com/docs](https://spudsps.com/docs/) (source: `~/Code/spudsps-web`, `packages/web/src/pages/docs.astro`);
+[spudsps.com/install](https://spudsps.com/install/) (source: `~/Code/spudsps-web`, `packages/web/src/pages/install.astro`);
 README.md is a short introduction and quick start. Update the site docs when behaviour or configuration changes.
 
 ## Versioning
