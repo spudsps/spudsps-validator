@@ -12,7 +12,7 @@ export function packageVersion(): string {
   }
 }
 
-/** Version sent with validate_block / check_in_validator unless VALIDATOR_VERSION overrides it: `1.6.0/spud-v0.3.0`. */
+/** Version sent with validate_block / check_in_validator unless VALIDATOR_VERSION overrides it: `1.6.0/spud-v1.6.0`. */
 export function defaultValidatorVersion(version = packageVersion()): string {
   return `${UPSTREAM_VERSION}/spud-v${version}`;
 }

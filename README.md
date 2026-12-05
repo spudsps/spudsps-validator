@@ -35,6 +35,10 @@ spud status
 
 See [spudsps.com/install](https://spudsps.com/install/) for complete instructions.
 
+## Versions
+
+Spud's major and minor match the upstream [SPS-Validator](https://github.com/TheSPSDAO/SPS-Validator) consensus it implements: Spud 1.6.z follows upstream 1.6 rules. Upstream minors change consensus, so a node must run the Spud minor matching the network. Spud's own changes move the patch. Validators report `<upstream version>/spud-v<spud version>`, for example `1.6.0/spud-v1.6.0`.
+
 ## Publisher
 
 Published by [nullfame](https://github.com/nullfame) under the [MIT license](LICENSE.txt).
