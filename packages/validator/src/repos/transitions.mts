@@ -10,6 +10,8 @@ export const TRANSITION_POINTS = {
   adjust_token_distribution_strategy: 101928051,
   fix_multi_undelegate_crash: 103680250,
   delegation_offer_block: 105920215,
+  token_quantity_precision: 112189538,
+  validator_security_fixes: 112385136,
 } as const;
 
 export type TransitionPointName = keyof typeof TRANSITION_POINTS;

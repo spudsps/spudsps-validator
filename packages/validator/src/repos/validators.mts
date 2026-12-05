@@ -50,11 +50,25 @@ function into(r: ValidatorRow, block_num: number): ValidatorEntry {
   return versioned({ ...rawRow(r), total_votes: scaledToNumber(r.total_votes, 3) } as ValidatorEntry, block_num);
 }
 
-/** ORDER BY total_votes DESC, account_name */
-function orderValidators(rows: ValidatorRow[]): ValidatorRow[] {
+/** Bytewise (COLLATE "C") comparison of UTF-8 text. */
+function byteCompare(a: string, b: string): number {
+  return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+/** Upstream 1.6.0 rankedValidators order argument: a block number, or always canonical. */
+export type OrderAt = number | "canonical" | undefined;
+
+/** Canonical ranking (bytewise ties) applies from validator_security_fixes. */
+function isCanonical(orderAt: OrderAt): boolean {
+  return orderAt === "canonical" || (orderAt !== undefined && TRANSITION_POINTS.validator_security_fixes <= orderAt);
+}
+
+/** ORDER BY total_votes DESC, account_name (COLLATE "C" when canonical) */
+function orderValidators(rows: ValidatorRow[], orderAt?: OrderAt): ValidatorRow[] {
+  const tie = isCanonical(orderAt) ? byteCompare : pgCompare;
   return rows.sort((a, b) => {
     if (a.total_votes !== b.total_votes) return a.total_votes > b.total_votes ? -1 : 1;
-    return pgCompare(a.account_name, b.account_name);
+    return tie(a.account_name, b.account_name);
   });
 }
 
@@ -128,18 +142,21 @@ export class ValidatorRepository {
     return [new EventLog("update", "validators", into(row, action.op.block_num))];
   }
 
-  getValidators(params: { limit?: number; is_active?: boolean; reward_account?: string }): ReturnType<typeof rawRow>[] {
+  getValidators(params: { limit?: number; is_active?: boolean; reward_account?: string }, orderAt?: OrderAt): ReturnType<typeof rawRow>[] {
     let rows = this.state.validators.all();
     if (params.is_active !== undefined) rows = rows.filter((r) => r.is_active === params.is_active);
     if (params.reward_account !== undefined) rows = rows.filter((r) => r.reward_account === params.reward_account);
-    rows = orderValidators(rows);
+    rows = orderValidators(rows, orderAt);
     if (params.limit !== undefined) rows = rows.slice(0, params.limit);
     return rows.map(rawRow);
   }
 
   /** Upstream isTopValidator: active, total_votes > 0, ORDER BY total_votes DESC, account_name, LIMIT n. */
-  isTopValidator(account: string, num_top_validators: number): boolean {
-    const rows = orderValidators(this.state.validators.all().filter((r) => r.is_active && r.total_votes > 0n)).slice(0, num_top_validators);
+  isTopValidator(account: string, num_top_validators: number, blockNum?: number): boolean {
+    const rows = orderValidators(
+      this.state.validators.all().filter((r) => r.is_active && r.total_votes > 0n),
+      blockNum,
+    ).slice(0, num_top_validators);
     return rows.some((r) => r.account_name === account);
   }
 
@@ -152,7 +169,10 @@ export class ValidatorRepository {
     const cfg = this.config.validator;
     if (!cfg) return null;
     if (cfg.paused_until_block > block.block_num) return null;
-    const rows = orderValidators(this.state.validators.all().filter((r) => r.is_active && r.total_votes > 0n));
+    const rows = orderValidators(
+      this.state.validators.all().filter((r) => r.is_active && r.total_votes > 0n),
+      block.block_num,
+    );
     const valid = rows.map((r) => into(r, block.block_num));
     const min_validators = cfg.min_validators;
     if (min_validators === undefined || rows.length < min_validators) return null;

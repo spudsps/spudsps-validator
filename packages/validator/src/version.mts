@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 
 /** Upstream TheSPSDAO/SPS-Validator release this port follows (hash parity target). */
-export const UPSTREAM_VERSION = "1.5.1";
+export const UPSTREAM_VERSION = "1.6.0";
 
 /** This package's version from its package.json; "unknown" when bundled without it (e.g. in a Lambda). */
 export function packageVersion(): string {
@@ -12,7 +12,7 @@ export function packageVersion(): string {
   }
 }
 
-/** Version sent with validate_block / check_in_validator unless VALIDATOR_VERSION overrides it: `1.5.1/spud-v0.3.0`. */
+/** Version sent with validate_block / check_in_validator unless VALIDATOR_VERSION overrides it: `1.6.0/spud-v0.3.0`. */
 export function defaultValidatorVersion(version = packageVersion()): string {
   return `${UPSTREAM_VERSION}/spud-v${version}`;
 }

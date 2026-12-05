@@ -261,7 +261,7 @@ export class PriceFeedDuty {
       st.nextBlock = undefined;
       return;
     }
-    if (!this.svc.validators.isTopValidator(account, v.num_top_validators)) return;
+    if (!this.svc.validators.isTopValidator(account, v.num_top_validators, block_num)) return;
     if (v.reward_start_block > head_block) return;
     if (v.paused_until_block > 0 && v.paused_until_block > head_block) return;
 

@@ -3,6 +3,7 @@
  * apps/sps-validator/src/sps/actions/schema.ts). We use the same yup version
  * (0.32.11) so casting and validation behave identically.
  */
+import { BigNumber } from "bignumber.js";
 import yup from "yup";
 import { isHiveAccount, isSystemAccount } from "./util/accounts.mjs";
 
@@ -58,6 +59,47 @@ export class Schema<T extends AnyObjectSchema> {
   }
 }
 
+/** OperationData fields that select a schema (upstream quantity.ts forOperation). */
+export type SchemaOp = { readonly isVirtual?: boolean; readonly block_num: number };
+export type TransitionCheck = { isTransitioned(name: "token_quantity_precision", block_num: number): boolean };
+
+/** Upstream apps/sps-validator/src/sps/actions/quantity.ts isPreciseQuantity. */
+function isPreciseQuantity(value: unknown): boolean {
+  if (typeof value !== "number" && (typeof value !== "string" || value.trim() === "")) return false;
+  const amount = new BigNumber(value);
+  return amount.isFinite() && amount.isEqualTo(amount.decimalPlaces(3));
+}
+
+/** Upstream quantity.ts hasPreciseQuantityField. */
+export function hasPreciseQuantityField(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.prototype.propertyIsEnumerable.call(value, "qty") &&
+    "qty" in value &&
+    isPreciseQuantity((value as { qty: unknown }).qty)
+  );
+}
+
+const preciseQty = qty.test("balance-precision", "Quantity must have at most three decimal places.", isPreciseQuantity);
+
+export type QuantitySchema<T extends AnyObjectSchema> = Schema<T> & { forOperation(op: SchemaOp, transitions: TransitionCheck): Schema<T> };
+
+/**
+ * Upstream quantity.ts quantitySchema: the legacy schema, plus a three-decimal variant
+ * that non-virtual operations use from the token_quantity_precision transition on.
+ */
+export function quantitySchema<T extends AnyObjectSchema>(name: string, build: (q: typeof qty, precise: boolean) => T): QuantitySchema<T> {
+  const legacy = new Schema(name, build(qty, false));
+  const precise = new Schema(name, build(preciseQty, true));
+  return Object.assign(legacy, {
+    forOperation(op: SchemaOp, transitions: TransitionCheck): Schema<T> {
+      return !op.isVirtual && transitions.isTransitioned("token_quantity_precision", op.block_num) ? precise : legacy;
+    },
+  });
+}
+
 export const test = new Schema(
   "test",
   object({
@@ -79,39 +121,35 @@ export const test = new Schema(
   }),
 );
 
-export const token_award = new Schema(
-  "token_award",
+export const token_award = quantitySchema("token_award", (q) =>
   object({
     to: hiveUsernameOrSystemAccount.required(),
     from: hiveUsernameOrSystemAccount.required(),
     token,
-    qty: qty.positive(),
+    qty: q.positive(),
   }),
 );
 
 const tokenTransferKey = mixed().optional();
-export const token_transfer = new Schema(
-  "token_transfer",
+export const token_transfer = quantitySchema("token_transfer", (q) =>
   object({
     to: hiveUsernameOrSystemAccount.required(),
     token,
-    qty: qty.positive(),
+    qty: q.positive(),
     key: tokenTransferKey,
   }),
 );
 
-export const burn = new Schema(
-  "burn",
+export const burn = quantitySchema("burn", (q) =>
   object({
     account: hiveUsernameOrSystemAccount.required(),
     to: systemAccount.required(),
     token,
-    qty: qty.positive(),
+    qty: q.positive(),
   }),
 );
 
-export const token_transfer_multi = new Schema(
-  "token_transfer_multi",
+export const token_transfer_multi = quantitySchema("token_transfer_multi", (q) =>
   object({
     type: string().strict().optional(),
     multi: array(
@@ -120,7 +158,7 @@ export const token_transfer_multi = new Schema(
         to: array(
           object({
             name: hiveUsernameOrSystemAccount.required(),
-            qty: qty.positive(),
+            qty: q.positive(),
             memo: string().strict().optional(),
             type: string().strict().optional(),
             key: tokenTransferKey,
@@ -131,66 +169,60 @@ export const token_transfer_multi = new Schema(
   }),
 );
 
-export const delegate_tokens = new Schema(
-  "delegate_tokens",
+export const delegate_tokens = quantitySchema("delegate_tokens", (q) =>
   object({
     token,
     to: hiveUsernameOrSystemAccount.required(),
-    qty: qty.positive(),
+    qty: q.positive(),
     player: hiveAccount.optional(),
   }),
 );
 
-export const undelegate_tokens = new Schema(
-  "undelegate_tokens",
+export const undelegate_tokens = quantitySchema("undelegate_tokens", (q) =>
   object({
     token,
     from: hiveUsernameOrSystemAccount.required(),
-    qty: qty.positive(),
+    qty: q.positive(),
     player: hiveAccount.optional(),
   }),
 );
 
-export const return_tokens = new Schema(
-  "return_tokens",
+export const return_tokens = quantitySchema("return_tokens", (q) =>
   object({
     token,
     from: hiveUsernameOrSystemAccount.required(),
-    qty: qty.positive(),
+    qty: q.positive(),
     player: hiveAccount.optional(),
   }),
 );
 
-export const undelegate_tokens_multi = new Schema(
-  "undelegate_tokens_multi",
+export const undelegate_tokens_multi = quantitySchema("undelegate_tokens_multi", (q) =>
   object({
     token,
-    data: array(object({ from: hiveUsernameOrSystemAccount.required(), qty: qty.positive() }))
+    data: array(object({ from: hiveUsernameOrSystemAccount.required(), qty: q.positive() }))
       .required()
       .min(1),
     player: hiveAccount.optional(),
   }),
 );
 
-export const stake_tokens = new Schema(
-  "stake_tokens",
+export const stake_tokens = quantitySchema("stake_tokens", (q) =>
   object({
     token,
     to_player: hiveUsernameOrSystemAccount,
     from_player: systemAccount.optional(),
-    qty: qty.positive(),
+    qty: q.positive(),
   }),
 );
 
-export const stake_tokens_multi = new Schema(
-  "stake_tokens_multi",
+export const stake_tokens_multi = quantitySchema("stake_tokens_multi", (q) =>
   object({
     token,
     to_player: hiveUsernameOrSystemAccount,
     multi: array(
       object({
         from: systemAccount.required(),
-        qty: qty.positive(),
+        qty: q.positive(),
       }),
     )
       .min(1)
@@ -198,11 +230,10 @@ export const stake_tokens_multi = new Schema(
   }),
 );
 
-export const unstake_tokens = new Schema(
-  "unstake_tokens",
+export const unstake_tokens = quantitySchema("unstake_tokens", (q) =>
   object({
     token,
-    qty: qty.positive(),
+    qty: q.positive(),
   }),
 );
 
@@ -238,6 +269,8 @@ export const token_unstaking = new Schema(
     update: updateFn,
   }),
 );
+
+export const token_unstaking_with_reschedule = new Schema(token_unstaking.action_name, token_unstaking.actionSchema.shape({ unstake_amount: qty.min(0) }));
 
 export const approve_validator = new Schema(
   "approve_validator",
@@ -365,25 +398,30 @@ export const set_authority = new Schema(
   }).unknown(true),
 );
 
-export const create_promise_legacy = new Schema(
-  "create_promise",
+const delegationPromiseParams = object().unknown(true).optional();
+const preciseDelegationPromiseParams = delegationPromiseParams.test(
+  "balance-precision",
+  "Promise quantity must have at most three decimal places.",
+  (params, { parent }) => (parent.type !== "delegation" && parent.type !== "delegation_offer") || hasPreciseQuantityField(params),
+);
+
+export const create_promise_legacy = quantitySchema("create_promise", (_q, precise) =>
   object({
     controllers: array(string().strict().required()).min(1).required(),
     type: string().strict().required(),
     id: string().strict().required(),
     fulfill_timeout_seconds: number().strict().required(),
-    params: object().unknown(true).optional(),
+    params: precise ? preciseDelegationPromiseParams : delegationPromiseParams,
   }),
 );
 
-export const create_promise = new Schema(
-  "create_promise",
+export const create_promise = quantitySchema("create_promise", (_q, precise) =>
   object({
     controllers: array(string().strict().required()).min(1).required(),
     type: string().strict().required(),
     id: string().strict().nullable().optional(),
     fulfill_timeout_seconds: number().strict().optional(),
-    params: object().unknown(true).optional(),
+    params: precise ? preciseDelegationPromiseParams : delegationPromiseParams,
   }),
 );
 
@@ -392,6 +430,14 @@ export const cancel_promise = new Schema(
   object({
     type: string().strict().required(),
     id: string().strict().required(),
+  }),
+);
+
+export const cancel_promise_multi = new Schema(
+  "cancel_promise_multi",
+  object({
+    type: string().strict().required(),
+    ids: array(string().strict().required()).strict().min(1).required(),
   }),
 );
 
@@ -411,21 +457,26 @@ export const complete_promise = new Schema(
   }),
 );
 
-export const fulfill_promise = new Schema(
-  "fulfill_promise",
+const fulfillmentMetadata = object().unknown(true).optional();
+const preciseFulfillmentMetadata = fulfillmentMetadata.test(
+  "balance-precision",
+  "Fill quantity must have at most three decimal places.",
+  (metadata, { parent }) => parent.type !== "delegation_offer" || hasPreciseQuantityField(metadata),
+);
+
+export const fulfill_promise = quantitySchema("fulfill_promise", (_q, precise) =>
   object({
     type: string().strict().required(),
     id: string().strict().required(),
-    metadata: object().unknown(true).optional(),
+    metadata: precise ? preciseFulfillmentMetadata : fulfillmentMetadata,
   }),
 );
 
-export const fulfill_promise_multi = new Schema(
-  "fulfill_promise_multi",
+export const fulfill_promise_multi = quantitySchema("fulfill_promise_multi", (_q, precise) =>
   object({
     type: string().strict().required(),
     ids: array(string().strict().required()).min(1).required(),
-    metadata: object().unknown(true).optional(),
+    metadata: precise ? preciseFulfillmentMetadata : fulfillmentMetadata,
   }),
 );
 
@@ -503,11 +554,23 @@ export const delegation_offer_params_schema = object({
   source_promise_id: string().strict().optional(),
 });
 
-export const delegation_offer_fulfill_metadata_schema = object({
+export const MAX_RENTAL_BLOCK = 2_147_483_647;
+
+export const legacy_fulfill_metadata_schema = object({
   borrower: hiveAccount.required(),
   rental_id: string().strict().required(),
   qty: qty.positive(),
   expiration_blocks: number().positive().integer().required(),
+});
+
+/** Strict rental metadata from validator_security_fixes (upstream delegation_offer_promises.ts). */
+export const delegation_offer_fulfill_metadata_schema = legacy_fulfill_metadata_schema.shape({
+  // PostgreSQL varchar counts Unicode code points, not UTF-16 code units.
+  rental_id: string()
+    .strict()
+    .required()
+    .test("rental-id-length", "Rental ID exceeds 100 characters.", (id) => id !== undefined && Array.from(id).length <= 100),
+  expiration_blocks: number().strict().positive().integer().max(MAX_RENTAL_BLOCK).required(),
 });
 
 /** Legacy delegation promise params (features/delegation/delegation_promises.ts). */
